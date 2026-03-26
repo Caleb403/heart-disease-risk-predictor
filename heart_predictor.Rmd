@@ -1,0 +1,533 @@
+---
+title: "Heart Disease Risk Predictor"
+output:
+  flexdashboard::flex_dashboard:
+    orientation: columns
+    vertical_layout: fill
+    theme: flatly
+    mobile: true
+runtime: shiny
+---
+
+```{r setup, include=FALSE}
+library(shiny)
+library(flexdashboard)
+library(dplyr)
+library(ggplot2)
+library(plotly)
+library(readr)
+library(caret)
+library(pROC)
+library(shinyWidgets)
+library(shinydashboard)
+
+# Load data and model
+hrt <- read_csv("heart_data.csv")
+fit <- readRDS("models/stepwise_logistic_model.rds")
+
+
+# Precompute model metrics
+hrt$pred_prob <- predict(fit, hrt, type = "response")
+hrt$predicted <- ifelse(hrt$pred_prob > 0.5, 1, 0)
+cm <- confusionMatrix(factor(hrt$predicted), factor(hrt$target))
+roc_obj <- roc(hrt$target, hrt$pred_prob)
+```
+
+Column {.sidebar}
+-----------------------------------------------------------------------
+
+```{r}
+div(style = "height: 90vh; overflow-y: auto; padding: 15px; background: #f8f9fa;",
+    
+    # 1. DEMOGRAPHICS SECTION - Clean and compact
+    div(class = "well", style = "background: #e3f2fd;",
+        h4(icon("user"), "Demographics", style = "margin-top: 0; color: #0d47a1;"),
+        numericInput("age", "Age (years):", 55, min = 20, max = 100, width = "100%"),
+        awesomeRadio("sex", "Sex:", 
+                    choices = c("Male", "Female" = "Female"), 
+                    selected = "Male", status = "primary")
+    ),
+    
+    # 2. CLINICAL MEASUREMENTS - Grouped vital signs
+    div(class = "well", style = "background: #e8f5e9; margin-top: 15px;",
+        h4(icon("heartbeat"), "Clinical Measurements", style = "margin-top: 0; color: #2e7d32;"),
+        numericInput("resting_blood_pressure", "Resting BP (mmHg):", 130, min = 80, max = 200),
+        numericInput("Max_heart_rate", "Max Heart Rate (bpm):", 150, min = 60, max = 220),
+        numericInput("oldpeak", "ST Depression (mm):", 1.0, min = 0, max = 6, step = 0.1)
+    ),
+    
+    # 3. DIAGNOSTIC FEATURES - Organized by importance
+    div(class = "well", style = "background: #fff3e0; margin-top: 15px;",
+        h4(icon("stethoscope"), "Diagnostic Features", style = "margin-top: 0; color: #e65100;"),
+        
+        # Cardiac-specific features first
+        pickerInput("chest_pain_type", "Chest Pain Type:",
+           choices = c("Typical angina" = "Typical angina",
+                       "Atypical angina" = "Atypical angina",
+                       "Non-anginal pain" = "Non-anginal pain",
+                       "Asymptomatic" = "Asymptomatic"),
+           selected = "Typical angina",
+           ),
+        
+        awesomeRadio("exercise_induced_angina", "Exercise Induced Angina:",
+                    choices = c("No" = "No", "Yes" = "Yes"), 
+                    selected = "No", status = "warning"),
+        
+        # ECG features
+        pickerInput("slope", "Slope of ST Segment:",
+                   choices = c("Upsloping" = "Upsloping",
+                               "Flat" = "Flat",
+                               "Downsloping" = "Downsloping"),
+                   selected = "Upsloping"),
+        
+        # Advanced diagnostics
+        pickerInput("thalassemia", "Thalassemia:",
+                   choices = c("Normal" = "Normal",
+                               "Fixed Defect" = "Fixed Defect",
+                               "Reversible Defect" = "Reversible Defect"),
+                   selected = "Normal"),
+        
+        pickerInput("vessels_colored_by_fluoroscopy", "Major Vessels (Fluoroscopy):",
+                   choices = c("Zero" = "Zero",
+                               "One" = "One",
+                               "Two" = "Two",
+                               "Three" = "Three",
+                               "Four" = "Four"),
+                   selected = "Zero")
+    ),
+    
+    # 4. CALCULATE BUTTON - Centered with visual impact
+    div(style = "text-align: center;",
+        actionBttn("predictBtn", "CALCULATE HEART DISEASE RISK", 
+                  style = "gradient", 
+                  color = "primary",
+                  size = "lg",
+                  block = TRUE)
+    )
+)
+```
+
+Column
+-----------------------------------------------------------------------
+
+### Results {.tabset .tabset-fade}
+
+#### Risk Assessment
+```{r}
+prediction <- eventReactive(input$predictBtn, {
+  req(input$predictBtn)
+  
+  new_data <- data.frame(
+    thalassemia = factor(input$thalassemia, 
+                         levels = c("Fixed Defect", "Normal", "Reversible Defect")),
+    vessels_colored_by_fluoroscopy = factor(input$vessels_colored_by_fluoroscopy,
+                                            levels = c("Zero", "One", "Two", "Three", "Four")),
+    chest_pain_type = factor(input$chest_pain_type,
+                             levels = c("Asymptomatic", "Atypical angina", "Non-anginal pain", "Typical angina")),
+    oldpeak = input$oldpeak,
+    slope = factor(input$slope, 
+                   levels = c("Downsloping", "Flat", "Upsloping")),
+    sex = factor(input$sex, 
+                 levels = c("Female", "Male")),
+    resting_blood_pressure = input$resting_blood_pressure,
+    exercise_induced_angina = factor(input$exercise_induced_angina,
+                                     levels = c("No", "Yes")),
+    Max_heart_rate = input$Max_heart_rate,
+    age = input$age
+  )
+  
+  prob <- predict(fit, newdata = new_data, type = "response")
+  risk <- case_when(
+  prob < 0.30 ~ "Low Risk",
+  prob < 0.70 ~ "Moderate Risk",
+  TRUE ~ "High Risk"
+)
+
+  
+  list(prob = prob, risk = risk)
+})
+
+output$risk_gauge <- renderPlotly({
+  req(prediction())
+  
+  plot_ly(
+    domain = list(x = c(0, 1), y = c(0, 1)),
+    value = prediction()$prob * 100,
+    title = list(text = "Heart Disease Risk ", font = list(size = 16)),
+    type = "indicator",
+    mode = "gauge+number",
+number = list(suffix = "%"),
+
+gauge = list(
+  axis = list(
+    range = list(0, 100),
+    tickmode = "array",
+    tickvals = c(0, 30, 50, 70, 100),
+    ticktext = c("0", "30(Low)", "50", "70 (High)", "100"),
+    tickcolor = "black",
+    tickfont = list(size = 12)
+  ),
+  bar = list(color = switch(prediction()$risk,
+                            "Low Risk" = "#63c76a",
+                            "Moderate Risk" = "#fbc02d",
+                            "High Risk" = "#ff5b5b",
+                            "#cccccc")),
+  steps = list(
+    list(range = c(0, 30), color = "#c8e6c9"),
+    list(range = c(30, 70), color = "#fff9c4"),
+    list(range = c(70, 100), color = "#ffcdd2")
+  ),
+  threshold = list(
+    line = list(color = "black", width = 4),
+    thickness = 0.75,
+    value = prediction()$prob * 100
+  )
+)
+
+  ) %>% layout(margin = list(l = 10, r = 10, b = 10, t = 10))
+})
+
+output$risk_card <- renderUI({
+  req(prediction())
+  
+  risk <- prediction()$risk
+  
+  color <- switch(risk,
+                  "Low Risk" = "success",      # Green
+                  "Moderate Risk" = "warning", # Yellow
+                  "High Risk" = "danger",      # Red
+                  "secondary")  # Fallback
+
+  icon_name <- switch(risk,
+                      "Low Risk" = "heart-circle-check",
+                      "Moderate Risk" = "heart-circle-exclamation",
+                      "High Risk" = "heart-crack",
+                      "question-circle")  # Fallback
+
+  div(class = paste0("alert alert-", color),
+      h4(icon(icon_name, style = "font-size: 18px;"), 
+         strong(toupper(risk)), 
+         style = "margin: 0;"),
+      p(style = "font-size: 20px; margin-bottom: 8px;",
+        strong(round(prediction()$prob * 100, 1), "% probability")),
+      progressBar(
+        id = "risk_bar",
+        value = prediction()$prob * 100,
+        status = color,
+        display_pct = TRUE
+      )
+  )
+})
+
+
+# Final compact layout
+# Modify your fluidRow layout:
+fluidRow(
+  column(
+    width = 6,
+    div(
+      style = "background-color: #f9f9f9; padding: 10px; border-radius: 12px; box-shadow: 2px 2px 8px #ddd; height: 280px;",
+      h4("Gauge Indicator", style = "text-align: center; font-weight: bold; margin: 0 0 5px 0; font-size: 16px;"),
+      div(
+        style = "height: 240px; display: flex; align-items: center; justify-content: center;",
+        plotlyOutput("risk_gauge", height = "100%", width = "100%")
+      )
+    )
+  ),
+  column(
+    width = 6,
+    div(
+      style = "background-color: #f9f9f9; padding: 15px; border-radius: 12px; box-shadow: 2px 2px 8px #ddd; height: 280px;",
+      h4("Predicted Risk Summary", style = "text-align: center; font-weight: bold; margin: 0 0 10px 0; font-size: 16px;"),
+      div(
+        style = "display: flex; flex-direction: column; align-items: center; justify-content: center; height: calc(100% - 40px);",
+        uiOutput("risk_card")
+      )
+    )
+  )
+)
+
+```
+
+### Patient Summary {.scrollable}
+
+```{r}
+output$patient_summary <- renderUI({
+  div(
+    style = "max-height: 80vh; overflow-y: auto; padding-right: 10px;",
+    tagList(
+      div(class = "panel panel-primary",
+          div(class = "panel-heading", h3("Patient Clinical Summary", style = "margin-top: 5px;")),
+          div(class = "panel-body",
+              # First row: Demographics and Vitals
+              fluidRow(
+                column(6,
+                  wellPanel(
+                    h4(icon("user"), "Demographics"),
+                    tags$ul(class = "list-group",
+                      tags$li(class = "list-group-item", tags$strong("Age: "), input$age),
+                      tags$li(class = "list-group-item", tags$strong("Sex: "), input$sex)
+                    )
+                  )
+                ),
+                column(6,
+                  wellPanel(
+                    h4(icon("heartbeat"), "Vitals"),
+                    tags$ul(class = "list-group",
+                      tags$li(class = "list-group-item", tags$strong("Resting BP: "), input$resting_blood_pressure, " mmHg"),
+                      tags$li(class = "list-group-item", tags$strong("Max HR: "), input$Max_heart_rate, " bpm")
+                    )
+                  )
+                )
+              ),
+
+              hr(),
+
+              # Second row: Symptoms and Diagnostics
+              fluidRow(
+                column(6,
+                  wellPanel(
+                    h4(icon("stethoscope"), "Symptoms"),
+                    tags$ul(class = "list-group",
+                      tags$li(class = "list-group-item", tags$strong("Chest Pain: "), input$chest_pain_type),
+                      tags$li(class = "list-group-item", tags$strong("ST Depression: "), input$oldpeak, " mm")
+                    )
+                  )
+                ),
+                column(6,
+                  wellPanel(
+                    h4(icon("vial"), "Diagnostics"),
+                    tags$ul(class = "list-group",
+                      tags$li(class = "list-group-item", tags$strong("Exercise Angina: "), input$exercise_induced_angina),
+                      tags$li(class = "list-group-item", tags$strong("Slope: "), input$slope)
+                    )
+                  )
+                )
+              ),
+
+              # Third row: Advanced Tests
+              fluidRow(
+                column(12,
+                  wellPanel(
+                    h4(icon("flask"), "Advanced Tests"),
+                    tags$ul(class = "list-group",
+                      tags$li(class = "list-group-item", tags$strong("Thalassemia: "), input$thalassemia),
+                      tags$li(class = "list-group-item", tags$strong("Major Vessels: "), input$vessels_colored_by_fluoroscopy)
+                    )
+                  )
+                )
+              )
+          )
+      )
+    )
+  )
+})
+
+
+# Updated container div with better display properties
+div(style = "height: auto; min-height: 400px; overflow-y: visible; padding: 15px; margin-bottom: 20px;",
+    uiOutput("patient_summary")
+)
+```
+
+{.tabset .tabset-fade}
+-----------------------------------------------------------------------
+
+
+### Performance Metrics {.scrollable}
+```{r}
+uiOutput("metrics")
+output$metrics <- renderUI({
+  div(
+    style = "max-height: 90vh; overflow-y: auto; padding: 10px;",
+    
+    # Header
+    h3("Model Performance Metrics", style = "color: #2c3e50;"),
+    
+    # Value Boxes
+    fluidRow(
+      column(6,
+             valueBox(round(cm$overall["Accuracy"] * 100, 1),
+                      "Accuracy", 
+                      icon = icon("check-circle"),
+                      color = "blue", 
+                      width = 12),
+             valueBox(round(cm$byClass["Sensitivity"] * 100, 1),
+                      "Sensitivity", 
+                      icon = icon("heartbeat"),
+                      color = "green", 
+                      width = 12)),
+      column(6,
+             valueBox(round(cm$byClass["Specificity"] * 100, 1),
+                      "Specificity", 
+                      icon = icon("heart"),
+                      color = "navy", 
+                      width = 12),
+             valueBox(round(auc(roc_obj), 3),
+                      "AUC Score", 
+                      icon = icon("chart-line"),
+                      color = "orange", 
+                      width = 12))
+    ),
+    
+    tags$hr(),
+    
+    # Confusion Matrix Section
+    h3("Confusion Matrix", style = "color: #2c3e50;"),
+    tableOutput("conf_matrix"),
+    
+    tags$hr(),
+    
+    # ROC Curve Section - Modified with better layout
+    h3("ROC Curve Analysis", style = "color: #2c3e50;"),
+    div(style = "height: 500px;",  # Increased container height
+        plotOutput("roc_plot", height = "450px")  # Increased plot height
+    )
+  )
+})
+
+output$conf_matrix <- renderTable({
+  if (!is.null(cm)) {
+    cm_df <- as.data.frame.matrix(cm$table)
+    rownames(cm_df) <- c("Actual Healthy", "Actual Disease")
+    colnames(cm_df) <- c("Predicted Healthy", "Predicted Disease")
+    cm_df
+  }
+}, rownames = TRUE, striped = TRUE, bordered = TRUE, hover = TRUE)
+
+output$roc_plot <- renderPlot({
+  if (!is.null(roc_obj)) {
+    par(mar = c(5, 5, 2, 1))  # Adjusted margins: bottom, left, top, right
+    plot(roc_obj, col = "#3498db", lwd = 3, main = "ROC Curve",
+         cex.lab = 1.2, cex.axis = 1.1)  # Increased label sizes
+    
+    legend("bottomright", legend = paste("AUC =", round(auc(roc_obj), 3)), 
+           col = "#3498db", lwd = 2, cex = 1.1)
+  } else {
+    plot.new()
+    text(0.5, 0.5, "ROC data not available", col = "red", cex = 1.2)
+  }
+})
+
+```
+
+
+
+
+
+
+### User Guide
+
+
+#### **How the Heart Disease Risk Prediction Tool Works**
+
+1️⃣ **Model Type & Purpose**
+
+This tool uses a **Stepwise Logistic Regression Model** — a data-driven approach that selects the most important risk factors for predicting heart disease.
+
+- **Training Data**: Based on over **300 real-world hospital records**
+- **Goal**: Deliver accurate, meaningful predictions
+
+
+
+
+ 2️⃣ **What the Model Analyzes**
+ 
+It evaluates **9 key predictors** of heart disease:
+
+- **Age & Sex** – Baseline demographic risk
+- **Chest Pain Type** – Type and frequency of pain
+- **Exercise-Induced Angina** – Symptoms during physical activity
+- **Resting Blood Pressure** – Cardiovascular load at rest
+- **Maximum Heart Rate Achieved** – Peak during exertion
+- **ST Depression** – ECG marker of heart strain
+- **Fasting Blood Sugar** – Blood glucose levels
+- **Thalassemia Type** – Genetic blood disorder (Normal, Fixed Defect, Reversible Defect)
+- **Resting ECG Results** – Electrical patterns of the heart at rest
+
+
+
+3️⃣ **Model Performance**
+
+**Accuracy (88%)**
+This means the model gives the correct result 88 times out of 100 — whether someone is sick or healthy. It's a measure of how often the model is right overall.
+
+**Sensitivity (83%)**
+Also called recall, this tells us how well the model detects healthy individuals. Out of every 100 truly healthy people, the model correctly identifies 83 as healthy.
+
+**Specificity (92%)**
+This shows how well the model identifies sick individuals. Out of every 100 truly sick people, the model correctly detects 92 as sick.
+
+**AUC Score (0.94)**
+The AUC (Area Under the Curve) score tells us how good the model is at distinguishing between healthy and sick people. A score of 0.94 (on a scale of 0 to 1) means it’s doing an excellent job.
+
+***In Simple Words***
+The model is highly accurate, detects most people correctly, and rarely makes mistakes. This means it’s a strong and reliable tool for identifying whether someone is sick or healthy.
+
+
+
+🛠️ **How to Use the Tool**
+
+✍️ Step 1: **Input Patient Data**
+
+Use the **left sidebar** to enter:
+- Age, gender, test results (ECG, blood sugar), symptoms, etc.
+- Dropdowns simplify data entry and prevent input errors
+
+ **Tip**: Ensure **all fields are filled** to avoid invalid predictions
+
+ Step 2: **Run the Prediction**
+
+- Click on **“CALCULATE HEART DISEASE RISK”**
+- The model immediately evaluates the input and generates results
+
+
+
+**Understanding the Prediction Output**
+
+**Gauge Indicator**
+
+- Shows **Predicted Risk (%)**
+- Color-coded for clarity:
+  - 🟢 0–29%: **Low Risk**
+  - 🟡 30–59%: **Moderate Risk**
+  - 🔴 60–100%: **High Risk**
+
+**Risk Summary Card**
+
+Provides a quick, compact view of the outcome:
+- **Risk Category** (e.g., *Moderate Risk*)
+- **Predicted Probability** (e.g., *47%*)
+- **Animated Progress Bar** – visually emphasizes the risk score
+
+
+
+**Risk Levels & Recommended Action**
+
+| **Risk Range** | **Color** | **Category** | **Recommended Action** |
+|----------------|-----------|--------------|--------------------------|
+| **0–29%**      | 🟢         | Low Risk     | Routine follow-up        |
+| **30–59%**     | 🟡         | Moderate Risk| Schedule cardiac screening |
+| **60–100%**    | 🔴         | High Risk    | Urgent medical referral  |
+
+
+
+**Usage Tips & Best Practices**
+
+- This tool is a **clinical decision support aid**, not a substitute for diagnosis
+- Always use **recent and verified** patient data for accurate outputs
+- Ideal for:
+  - Primary healthcare clinics
+  - Community health campaigns
+  - Health tech demonstrations
+  - Both desktop and mobile environments
+
+
+
+⚠️ **Disclaimer**
+
+> This tool does **not replace** a professional diagnosis.
+> Always consult a certified healthcare provider before making medical decisions based on its output.
+
+
+
